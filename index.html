@@ -34,7 +34,7 @@ button.on{background:var(--t);color:#001a07}
 <div id="tl" class="t"></div><div id="tr" class="t"></div>
 <div id="bar"><button id="bnv" class="on">NV</button><span id="st">STANDBY</span></div>
 <div id="start">
- <h1>HOG-X 90</h1><div>TACTICAL GOGGLE HUD // BUILD 3 PEOPLE-ONLY</div>
+ <h1>HOG-X 90</h1><div>TACTICAL GOGGLE HUD // BUILD 4 CLEAN OUTLINE</div>
  <p>Allow camera and motion access, then point the rear camera at people. Needs an internet connection the first time to load the detection model.</p>
  <button id="go">ENGAGE</button><div id="err"></div>
 </div>
@@ -46,8 +46,7 @@ const MODEL='https://storage.googleapis.com/mediapipe-models/image_segmenter/dee
 const $=id=>document.getElementById(id),MONO='ui-monospace,Menlo,monospace',G='#39ff6a',T='#4fe3d4',RED='#ff3b30',MIN=70;
 const stage=$('stage'),vid=$('vid'),ov=$('ov'),ox=ov.getContext('2d'),fr=$('frame'),fx=fr.getContext('2d'),st=$('st');
 const ac=document.createElement('canvas'),ax=ac.getContext('2d');ac.width=256;ac.height=144;
-const oc=document.createElement('canvas'),oo=oc.getContext('2d');
-let seg=null,GN=0,acc,bin,seen,q,idata,tracks=[],tid=0,fps=0,lastT=0,nTgt=0;
+let seg=null,GN=0,acc,tmp,fld,bin,seen,q,tracks=[],tid=0,fps=0,lastT=0,nTgt=0;
 let hd=null,pitch=0,roll=0,hasOri=false,gotAbs=false;
 
 /* ---------- static HUD frame (drawn only on resize) ---------- */
@@ -77,52 +76,106 @@ async function initSeg(){
   try{seg=await mk('GPU');seg.segment(ac,()=>{})}catch(e){seg=await mk('CPU');seg.segment(ac,()=>{})}
   st.textContent='AI ONLINE';
 }
-function tri(x,y,a){ox.save();ox.translate(x,y);ox.rotate(a);ox.beginPath();ox.moveTo(0,-5);ox.lineTo(5,5);ox.lineTo(-5,5);ox.closePath();ox.fill();ox.restore()}
+const DX=[1,1,0,-1,-1,-1,0,1],DY=[0,1,1,1,0,-1,-1,-1];
+function tri(x,y,a,z){z=z||5;ox.save();ox.translate(x,y);ox.rotate(a);ox.beginPath();ox.moveTo(0,-z);ox.lineTo(z,z);ox.lineTo(-z,z);ox.closePath();ox.fill();ox.restore()}
 function chev(x,y,s){ox.beginPath();ox.moveTo(x-s,y-s*.5);ox.lineTo(x,y+s*.5);ox.lineTo(x+s,y-s*.5);ox.stroke()}
+/* follow the outer edge of a blob, returns flat [x,y,x,y...] in grid cells */
+function trace(start,w,h){
+  const pts=[],sx=start%w,sy=(start/w)|0;let cx=sx,cy=sy,b=4,g=0;
+  do{
+    pts.push(cx,cy);let moved=false;
+    for(let k=1;k<=8;k++){
+      const d=(b+k)&7,nx=cx+DX[d],ny=cy+DY[d];
+      if(nx>=0&&ny>=0&&nx<w&&ny<h&&bin[ny*w+nx]){
+        const pd=(d+7)&7,vx=DX[pd]-DX[d],vy=DY[pd]-DY[d];
+        for(let j=0;j<8;j++)if(DX[j]===vx&&DY[j]===vy){b=j;break}
+        cx=nx;cy=ny;moved=true;break;
+      }
+    }
+    if(!moved)break;
+  }while((cx!==sx||cy!==sy)&&++g<6000);
+  return pts;
+}
+/* average neighbouring points so the staircase turns into a smooth curve */
+function smooth(a){
+  const n=a.length/2;
+  for(let pass=0;pass<2;pass++){
+    const b=new Array(a.length);
+    for(let i=0;i<n;i++){let sx=0,sy=0;for(let k=-3;k<=3;k++){const j=(((i+k)%n)+n)%n;sx+=a[j*2];sy+=a[j*2+1]}b[i*2]=sx/7;b[i*2+1]=sy/7}
+    a=b;
+  }
+  return a;
+}
+function curve(a,X,Y){
+  const n=a.length/2,P=[];
+  for(let i=0;i<n;i+=2)P.push([X(a[i*2]+.5),Y(a[i*2+1]+.5)]);
+  const m=P.length;if(m<4)return false;
+  ox.beginPath();ox.moveTo((P[m-1][0]+P[0][0])/2,(P[m-1][1]+P[0][1])/2);
+  for(let i=0;i<m;i++){const p=P[i],r=P[(i+1)%m];ox.quadraticCurveTo(p[0],p[1],(p[0]+r[0])/2,(p[1]+r[1])/2)}
+  ox.closePath();return true;
+}
 
 function onMask(u8,w,h){
   const n=w*h;
-  if(n!==GN){GN=n;acc=new Float32Array(n);bin=new Uint8Array(n);seen=new Uint8Array(n);q=new Int32Array(n);oc.width=w;oc.height=h;idata=oo.createImageData(w,h)}
+  if(n!==GN){GN=n;acc=new Float32Array(n);tmp=new Float32Array(n);fld=new Float32Array(n);bin=new Uint8Array(n);seen=new Uint8Array(n);q=new Int32Array(n)}
+  for(let i=0;i<n;i++)acc[i]=acc[i]*.6+(u8[i]===15?.4:0);   /* class 15 = person */
+  for(let y=0;y<h;y++){const r=y*w;for(let x=0;x<w;x++){tmp[r+x]=(acc[r+(x>0?x-1:x)]+acc[r+x]+acc[r+(x<w-1?x+1:x)])/3}}
+  for(let y=0;y<h;y++){const r=y*w,u=(y>0?y-1:y)*w,dn=(y<h-1?y+1:y)*w;for(let x=0;x<w;x++)fld[r+x]=(tmp[u+x]+tmp[r+x]+tmp[dn+x])/3}
+  for(let i=0;i<n;i++)bin[i]=fld[i]>.45?1:0;
   seen.fill(0);
-  for(let i=0;i<n;i++){const a=acc[i]*.6+(u8[i]===15?.4:0);acc[i]=a;bin[i]=a>.5?1:0}   /* class 15 = person */
   const comps=[];let qt=0;
   for(let i=0;i<n;i++){
     if(!bin[i]||seen[i])continue;
     const s0=qt;q[qt++]=i;seen[i]=1;
-    for(let k=s0;k<qt;k++){const c=q[k],x=c%w;
-      if(x>0&&bin[c-1]&&!seen[c-1]){seen[c-1]=1;q[qt++]=c-1}
-      if(x<w-1&&bin[c+1]&&!seen[c+1]){seen[c+1]=1;q[qt++]=c+1}
-      if(c>=w&&bin[c-w]&&!seen[c-w]){seen[c-w]=1;q[qt++]=c-w}
-      if(c<n-w&&bin[c+w]&&!seen[c+w]){seen[c+w]=1;q[qt++]=c+w}}
+    for(let k=s0;k<qt;k++){const c=q[k],x=c%w,y=(c/w)|0;
+      for(let d=0;d<8;d++){const nx=x+DX[d],ny=y+DY[d];if(nx<0||ny<0||nx>=w||ny>=h)continue;const j=ny*w+nx;if(bin[j]&&!seen[j]){seen[j]=1;q[qt++]=j}}}
     const area=qt-s0;
     if(area<MIN){for(let k=s0;k<qt;k++)bin[q[k]]=0;continue}
     let x0=w,x1=0,y0=h,y1=0,sx=0,sy=0;
     for(let k=s0;k<qt;k++){const c=q[k],x=c%w,y=(c/w)|0;sx+=x;sy+=y;if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y}
-    comps.push({x0,x1,y0,y1,cx:sx/area,cy:sy/area,area});
+    /* head = the top slice of the silhouette */
+    const ph=y1-y0+1,band=Math.max(2,Math.round(ph*.12));let hx0=w,hx1=0;
+    for(let k=s0;k<qt;k++){const c=q[k],x=c%w,y=(c/w)|0;if(y<y0+band){if(x<hx0)hx0=x;if(x>hx1)hx1=x}}
+    const hs=Math.max((hx1-hx0+1)*1.5,ph*.13);
+    comps.push({x0,x1,y0,y1,cx:sx/area,cy:sy/area,area,start:i,hx:(hx0+hx1)/2,hy:y0+hs*.55,hs});
   }
   const W=stage.clientWidth,H=stage.clientHeight,d2=Math.min(devicePixelRatio||1,1.25);
   ox.setTransform(d2,0,0,d2,0,0);ox.clearRect(0,0,W,H);
   if(!comps.length){nTgt=0;tracks=[];return}
-  /* silhouette: red outline + faint red tint, drawn once as a small image and scaled up */
-  const d=idata.data;d.fill(0);
-  for(let i=0;i<n;i++){if(!bin[i])continue;const x=i%w,e=x===0||x===w-1||i<w||i>=n-w||!bin[i-1]||!bin[i+1]||!bin[i-w]||!bin[i+w],p=i*4;
-    d[p]=255;d[p+1]=e?64:15;d[p+2]=e?52:15;d[p+3]=e?255:50}
-  oo.putImageData(idata,0,0);
   const vw=vid.videoWidth,vh=vid.videoHeight,s=Math.max(W/vw,H/vh),dw=vw*s,dh=vh*s,ofx=(W-dw)/2,ofy=(H-dh)/2;
-  ox.imageSmoothingEnabled=true;ox.drawImage(oc,ofx,ofy,dw,dh);
   const X=g=>ofx+g*dw/w,Y=g=>ofy+g*dh/h;
   comps.sort((a,b)=>b.area-a.area);comps.length=Math.min(comps.length,6);
   const used=new Set();
-  for(const c of comps){let bt=null,bd=w*.12;for(const t of tracks){if(used.has(t))continue;const dd=Math.hypot(t.cx-c.cx,t.cy-c.cy);if(dd<bd){bd=dd;bt=t}}c.id=bt?bt.id:++tid;if(bt)used.add(bt)}
-  tracks=comps;nTgt=comps.length;
   for(const c of comps){
-    const x0=X(c.x0)-8,x1=X(c.x1+1)+8,y0=Y(c.y0)-8,y1=Y(c.y1+1)+8,mx=(x0+x1)/2,my=(y0+y1)/2,L=Math.max(10,Math.min(22,(y1-y0)/5));
-    ox.strokeStyle=ox.fillStyle=RED;ox.lineWidth=2;
+    let bt=null,bd=w*.12;
+    for(const t of tracks){if(used.has(t))continue;const dd=Math.hypot(t.cx-c.cx,t.cy-c.cy);if(dd<bd){bd=dd;bt=t}}
+    c.id=bt?bt.id:++tid;
+    if(bt){used.add(bt);c.hx=bt.hx+(c.hx-bt.hx)*.4;c.hy=bt.hy+(c.hy-bt.hy)*.4;c.hs=bt.hs+(c.hs-bt.hs)*.4}
+  }
+  tracks=comps;nTgt=comps.length;
+  ox.lineJoin='round';ox.lineCap='round';
+  for(const c of comps){
+    /* 1. clean outline */
+    const pts=trace(c.start,w,h);
+    if(pts.length>=16&&curve(smooth(pts),X,Y)){
+      ox.fillStyle='rgba(255,59,48,.10)';ox.fill();
+      ox.strokeStyle='rgba(255,59,48,.25)';ox.lineWidth=6;ox.stroke();
+      ox.strokeStyle=RED;ox.lineWidth=2.2;ox.stroke();
+    }
+    /* 2. body corner brackets */
+    const x0=X(c.x0)-8,x1=X(c.x1+1)+8,y0=Y(c.y0)-8,y1=Y(c.y1+1)+8,L=Math.max(10,Math.min(22,(y1-y0)/6));
+    ox.strokeStyle=ox.fillStyle=RED;ox.lineWidth=1.5;
     ox.beginPath();[[x0,y0,1,1],[x1,y0,-1,1],[x0,y1,1,-1],[x1,y1,-1,-1]].forEach(([x,y,a,b])=>{ox.moveTo(x+a*L,y);ox.lineTo(x,y);ox.lineTo(x,y+b*L)});ox.stroke();
-    tri(mx,y0-12,Math.PI);tri(x0-12,my,Math.PI/2);tri(x1+12,my,-Math.PI/2);tri(mx,y1+12,0);
-    ox.strokeStyle=T;ox.lineWidth=3;const cy2=y1-(y1-y0)*.22;chev(mx,cy2,12);chev(mx,cy2+9,12);chev(x1-10,y0+16,8);
+    /* 3. head box + crosshair */
+    const hx=X(c.hx+.5),hy=Y(c.hy+.5),hf=Math.max(14,c.hs*dw/w/2+3);
+    ox.lineWidth=1.5;ox.strokeRect(hx-hf,hy-hf,hf*2,hf*2);
+    const r=hf*.7,g=4;
+    ox.beginPath();ox.moveTo(hx-r,hy);ox.lineTo(hx-g,hy);ox.moveTo(hx+g,hy);ox.lineTo(hx+r,hy);ox.moveTo(hx,hy-r);ox.lineTo(hx,hy-g);ox.moveTo(hx,hy+g);ox.lineTo(hx,hy+r);ox.stroke();
+    tri(hx,hy-hf-8,Math.PI,4);tri(hx-hf-8,hy,Math.PI/2,4);tri(hx+hf+8,hy,-Math.PI/2,4);tri(hx,hy+hf+8,0,4);
+    /* 4. teal chevrons + tag */
+    ox.strokeStyle=T;ox.lineWidth=2.5;const cy2=y1-(y1-y0)*.22,mx=(x0+x1)/2;chev(mx,cy2,11);chev(mx,cy2+8,11);
     ox.fillStyle=RED;ox.font='bold 10px '+MONO;ox.textBaseline='bottom';ox.textAlign='left';
-    ox.fillText('TGT-'+String(c.id%100).padStart(2,'0')+' HOSTILE',Math.max(4,x0),Math.max(14,y0-18));
+    ox.fillText('TGT-'+String(c.id%100).padStart(2,'0')+' HOSTILE',Math.max(4,hx-hf),Math.max(14,hy-hf-16));
   }
 }
 function step(){
